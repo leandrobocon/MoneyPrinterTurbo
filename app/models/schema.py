@@ -118,10 +118,12 @@ class VideoParams(BaseModel):
     video_transition_mode: Optional[VideoTransitionMode] = None
     video_clip_duration: int = Field(default=6, ge=1)
     video_clip_speed: Optional[float] = 1.0
-    match_materials_to_script: bool = False
+    match_materials_to_script: bool = True
+    sync_scenes_to_audio: bool = True
     video_count: int = Field(default=1, ge=1)
 
-    channel_bumper_enabled: bool = False  # Whether to attach opening and ending videos
+    channel_bumper_enabled: Optional[bool] = None  # Whether to attach opening and ending videos (None = inherit from config.toml)
+    channel_bumper_after_scene1: Optional[bool] = None  # Insert opening video after Scene 1 cold-open hook (None = inherit from config.toml)
     channel_bumper_folder: str = "/Users/leandrobocon/Projects/cadernoanimado"
     opening_video: Optional[str] = None  # Intro video clip to prepend
     ending_video: Optional[str] = None  # Outro video clip to append
@@ -130,6 +132,9 @@ class VideoParams(BaseModel):
     video_materials: Optional[List[MaterialInfo]] = (
         None  # Materials used to generate the video
     )
+    comfyui_keyframe_dir: Optional[str] = None
+    comfyui_prompt_template: Optional[str] = None
+    comfyui_negative_prompt: Optional[str] = None
 
     custom_audio_file: Optional[str] = (
         None  # Custom audio file path, will ignore TTS and can still use Whisper subtitles
@@ -147,7 +152,7 @@ class VideoParams(BaseModel):
     video_music_prompt: str = Field(default="", max_length=2000)
     sonilo_bgm_prompt: str = Field(default="", max_length=2000)
 
-    subtitle_enabled: Optional[bool] = True
+    subtitle_enabled: Optional[bool] = bool(config.ui.get("subtitle_enabled", False))
     subtitle_position: Optional[str] = config.ui.get(
         "subtitle_position", "bottom"
     )  # top, bottom, center, custom, two_thirds_bottom

@@ -443,7 +443,11 @@ def generate_terms(task_id, params, video_script):
         "comfyui", "comfyui_wan", "drawthings", "draw_things", "openai_image",
         "wavespeed", "volcengine_seedance", "ofox", "metaso_minimax", "muapi"
     )
-    match_order = params.match_materials_to_script or is_ai_material
+    match_order = (
+        params.match_materials_to_script
+        or getattr(params, "sync_scenes_to_audio", True)
+        or is_ai_material
+    )
     if not video_terms:
         clean_text = utils.remove_pause_tags(video_script or "").strip()
         clip_dur = max(1, getattr(params, "video_clip_duration", 6) or 6)
@@ -915,13 +919,28 @@ def get_video_materials(
         )
         if params.video_source == "codex_image":
             generation_options["codex_image_context"] = codex_image_context
+        if params.video_source in ("comfyui", "comfyui_wan"):
+            if getattr(params, "comfyui_keyframe_dir", None):
+                generation_options["comfyui_keyframe_dir"] = params.comfyui_keyframe_dir
+            if getattr(params, "comfyui_prompt_template", None) is not None:
+                generation_options["comfyui_prompt_template"] = (
+                    params.comfyui_prompt_template
+                )
+            if getattr(params, "comfyui_negative_prompt", None) is not None:
+                generation_options["comfyui_negative_prompt"] = (
+                    params.comfyui_negative_prompt
+                )
         # 顺序匹配模式只在用户显式开启时生效。这里强制素材下载按关键词顺序
         # 轮询，避免某个早期关键词下载太多素材，把后续脚本主题挤出最终时间线。
         is_ai_material = params.video_source in (
             "comfyui", "comfyui_wan", "drawthings", "draw_things", "openai_image",
             "wavespeed", "volcengine_seedance", "ofox", "metaso_minimax", "muapi"
         )
-        match_order = params.match_materials_to_script or is_ai_material
+        match_order = (
+            params.match_materials_to_script
+            or getattr(params, "sync_scenes_to_audio", True)
+            or is_ai_material
+        )
         try:
             downloaded_videos = material.download_videos(
                 task_id=task_id,
@@ -1126,9 +1145,10 @@ def generate_final_videos(
     }
     source_usage = {}
     material_selections = []
+    sync_scenes = getattr(params, "sync_scenes_to_audio", True)
     source_groups = (
         _get_material_source_groups(task_id, downloaded_videos)
-        if (allocate_batch_materials and params.match_materials_to_script
+        if (allocate_batch_materials and (params.match_materials_to_script or sync_scenes)
             and params.video_source != "local")
         else {}
     )
@@ -1138,7 +1158,7 @@ def generate_final_videos(
         and bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
     )
     # Matching preserves keyword order; batch allocation varies each keyword's candidates.
-    if params.match_materials_to_script:
+    if params.match_materials_to_script or sync_scenes:
         video_concat_mode = VideoConcatMode.sequential
     elif params.video_count == 1:
         video_concat_mode = params.video_concat_mode
@@ -1191,6 +1211,7 @@ def generate_final_videos(
             ),
             scene_target_durations=scene_target_durations,
             match_materials_to_script=params.match_materials_to_script,
+            sync_scenes_to_audio=sync_scenes,
             **batch_options,
         )
         if allocate_batch_materials:
@@ -1295,11 +1316,34 @@ def generate_final_videos(
             ending_vid = getattr(params, "ending_video", "") or ending_vid or config.app.get("ending_video", "")
 
             if opening_vid or ending_vid:
+                intro_insert_after = None
+                is_bumper_after_scene1 = getattr(params, "channel_bumper_after_scene1", None)
+                if is_bumper_after_scene1 is None:
+                    is_bumper_after_scene1 = bool(config.app.get("channel_bumper_after_scene1", False))
+
+                if (
+                    is_bumper_after_scene1
+                    and opening_vid
+                    and scene_target_durations
+                    and len(scene_target_durations) >= 2
+                    and sum(scene_target_durations) > 0
+                ):
+                    raw_split = (
+                        float(scene_target_durations[0])
+                        * (float(audio_duration) / float(sum(scene_target_durations)))
+                    )
+                    intro_insert_after = video.find_nearest_silence_pause(
+                        audio_file,
+                        target_seconds=raw_split,
+                        search_window=3.5,
+                    )
+
                 try:
                     video.attach_intro_outro(
                         main_video_path=final_video_path,
                         opening_video=opening_vid,
                         ending_video=ending_vid,
+                        intro_insert_after_seconds=intro_insert_after,
                     )
                 except Exception as e:
                     logger.warning(f"failed to attach intro/outro: {e}")

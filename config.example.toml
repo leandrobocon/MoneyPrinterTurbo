@@ -269,8 +269,13 @@ twelvelabs_rerank_terms = false
 # twelvelabs_pegasus_model = "pegasus1.5"
 
 # Match search terms and downloaded materials to the script narrative order.
-# 默认关闭，开启后会减少随机性，使素材顺序更贴近文案结构。
-match_materials_to_script = false
+# Mantem a ordem dos materiais e termos correspondendo a sequencia do roteiro.
+match_materials_to_script = true
+
+# Strictly synchronize scene durations with narration audio and subtitles.
+# Sincroniza a duracao exata de cada cena com o tempo da fala do audio/legendas (.srt),
+# evitando que o video de uma parte invada as outras partes do roteiro.
+sync_scenes_to_audio = true
 
 # Optional Sonilo video-matched original background music.
 # Create a key at https://platform.sonilo.com/dashboard. The WebUI can also save
@@ -694,7 +699,8 @@ upload_post_max_pending_tasks = 10
 [whisper]
 # The model is downloaded automatically on first use unless a matching local
 # directory exists at ./models/whisper-{model_size}.
-model_size = "large-v3"
+# Modelos recomendados: "base" (~140MB, leve e preciso), "tiny" (~75MB, ultraleve).
+model_size = "base"
 # device: "cpu" or "cuda". Common compute types include "int8" for CPU and
 # "float16" or "int8_float16" for CUDA.
 device = "cpu"

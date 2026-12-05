@@ -1,4 +1,5 @@
 import json
+import mimetypes
 import os
 import random
 import shutil
@@ -124,11 +125,45 @@ def _negative_prompt() -> str:
     ).strip()
 
 
-def _format_prompt(term: str) -> str:
-    template = _prompt_template()
+def _format_prompt(term: str, template_override: str | None = None) -> str:
+    if template_override is not None:
+        template = str(template_override).strip()
+    else:
+        template = _prompt_template()
     if "{term}" in template:
         return template.replace("{term}", term)
     return f"{term}, {template}" if template else term
+
+
+def _upload_image_to_comfyui(base_url: str, image_path: str) -> str:
+    """Upload a local keyframe image to ComfyUI and return the saved filename."""
+    path = Path(image_path)
+    if not path.is_file():
+        raise ComfyUIError(f"Keyframe image not found: {image_path}")
+
+    mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    upload_url = f"{base_url.rstrip('/')}/upload/image"
+    try:
+        with open(path, "rb") as image_file:
+            resp = requests.post(
+                upload_url,
+                files={"image": (path.name, image_file, mime_type)},
+                data={"overwrite": "true"},
+                timeout=60,
+            )
+        resp.raise_for_status()
+        payload = resp.json()
+    except ComfyUIError:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to upload image to ComfyUI ({upload_url}): {e}")
+        raise ComfyUIError(f"Failed to upload image to ComfyUI: {e}")
+
+    uploaded_name = str(payload.get("name") or "").strip()
+    if not uploaded_name:
+        raise ComfyUIError(f"ComfyUI image upload did not return a filename: {payload}")
+    subfolder = str(payload.get("subfolder") or "").strip()
+    return f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name
 
 
 def _resolution_for_aspect(aspect: VideoAspect) -> tuple[int, int]:
@@ -367,6 +402,54 @@ def build_minimax_workflow(
     }
 
 
+def build_minimax_i2v_workflow(
+    positive_prompt: str,
+    negative_prompt: str,
+    width: int,
+    height: int,
+    frame_count: int,
+    uploaded_image_name: str,
+    steps: int = 8,
+    cfg: float = 1.0,
+    seed: int = 42,
+    fps: int = 24,
+) -> dict[str, Any]:
+    """Constructs the prompt graph for ComfyUI MiniMax H3 Image-to-Video."""
+    workflow = build_minimax_workflow(
+        positive_prompt=positive_prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        frame_count=frame_count,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        fps=fps,
+    )
+    workflow.pop("8", None)
+    workflow["13"] = {
+        "inputs": {
+            "image": uploaded_image_name,
+        },
+        "class_type": "LoadImage",
+    }
+    workflow["6"] = {
+        "inputs": {
+            "clip": ["2", 0],
+            "vae": ["3", 0],
+            "prompt": positive_prompt,
+            "width": width,
+            "height": height,
+            "length": max(5, frame_count),
+            "first_frame": ["13", 0],
+        },
+        "class_type": "MiniMaxH3ImageToVideo",
+    }
+    workflow["9"]["inputs"]["positive"] = ["6", 0]
+    workflow["9"]["inputs"]["latent_image"] = ["6", 1]
+    return workflow
+
+
 def build_qwen_image_workflow(
     positive_prompt: str,
     negative_prompt: str,
@@ -504,6 +587,9 @@ def generate_video(
     duration: int,
     save_dir: str,
     seed: int | None = None,
+    first_frame_path: str | None = None,
+    prompt_template_override: str | None = None,
+    negative_prompt_override: str | None = None,
 ) -> tuple[str | None, int]:
     """
     Submits a Wan 2.1 or MiniMax H3 video generation request to ComfyUI, waits for completion,
@@ -513,8 +599,15 @@ def generate_video(
     steps = _steps()
     cfg = _cfg()
     fps = _fps()
-    positive_prompt = _format_prompt(search_term)
-    negative_prompt = _negative_prompt()
+    positive_prompt = _format_prompt(
+        search_term,
+        template_override=prompt_template_override,
+    )
+    negative_prompt = (
+        str(negative_prompt_override).strip()
+        if negative_prompt_override is not None
+        else _negative_prompt()
+    )
     width, height = _resolution_for_aspect(video_aspect)
     frame_count = _calculate_wan_frame_count(duration, fps)
     actual_duration = max(1, round(frame_count / fps))
@@ -536,21 +629,42 @@ def generate_video(
         mm_frame_count = _calculate_minimax_frame_count(duration, mm_fps)
         actual_duration = max(1, round(mm_frame_count / mm_fps))
         mm_steps = 4  # Ultra-otimizado com Turbo LoRA para melhor desempenho no Mac MPS
-        logger.info(
-            f"ComfyUI MiniMax H3 fast video request: term={search_term!r}, prompt={positive_prompt!r}, "
-            f"resolution={mm_width}x{mm_height}, frames={mm_frame_count} (~{actual_duration}s), steps={mm_steps} (turbo)"
-        )
-        workflow = build_minimax_workflow(
-            positive_prompt=positive_prompt,
-            negative_prompt=negative_prompt,
-            width=mm_width,
-            height=mm_height,
-            frame_count=mm_frame_count,
-            steps=mm_steps,
-            cfg=1.0,
-            seed=actual_seed,
-            fps=mm_fps,
-        )
+        if first_frame_path and os.path.isfile(first_frame_path):
+            uploaded_image_name = _upload_image_to_comfyui(base_url, first_frame_path)
+            logger.info(
+                f"ComfyUI MiniMax H3 I2V video request: term={search_term!r}, "
+                f"first_frame={first_frame_path!r} -> {uploaded_image_name!r}, "
+                f"prompt={positive_prompt!r}, resolution={mm_width}x{mm_height}, "
+                f"frames={mm_frame_count} (~{actual_duration}s), steps={mm_steps} (turbo)"
+            )
+            workflow = build_minimax_i2v_workflow(
+                positive_prompt=positive_prompt,
+                negative_prompt=negative_prompt,
+                width=mm_width,
+                height=mm_height,
+                frame_count=mm_frame_count,
+                uploaded_image_name=uploaded_image_name,
+                steps=mm_steps,
+                cfg=1.0,
+                seed=actual_seed,
+                fps=mm_fps,
+            )
+        else:
+            logger.info(
+                f"ComfyUI MiniMax H3 fast video request: term={search_term!r}, prompt={positive_prompt!r}, "
+                f"resolution={mm_width}x{mm_height}, frames={mm_frame_count} (~{actual_duration}s), steps={mm_steps} (turbo)"
+            )
+            workflow = build_minimax_workflow(
+                positive_prompt=positive_prompt,
+                negative_prompt=negative_prompt,
+                width=mm_width,
+                height=mm_height,
+                frame_count=mm_frame_count,
+                steps=mm_steps,
+                cfg=1.0,
+                seed=actual_seed,
+                fps=mm_fps,
+            )
     else:
         logger.info(
             f"ComfyUI Wan 2.1 video request: term={search_term!r}, prompt={positive_prompt!r}, "

@@ -670,7 +670,7 @@ def save_config():
 _cfg = load_config()
 diagnostics = _SynchronizedConfig(_cfg.get("diagnostics", {}))
 app = _SynchronizedConfig(_cfg.get("app", {}))
-whisper = _cfg.get("whisper", {})
+whisper = _SynchronizedConfig(_cfg.get("whisper", {}))
 proxy = _cfg.get("proxy", {})
 azure = _SynchronizedConfig(_cfg.get("azure", {}))
 siliconflow = _SynchronizedConfig(_cfg.get("siliconflow", {}))

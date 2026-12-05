@@ -978,23 +978,35 @@ def _generate_clip_variant(
     variant_type: str,
     output_dir: str,
     threads: int = 2,
+    duration: float | None = None,
 ) -> str:
     """
     Generate a dynamic perspective variation of an already-rendered clip file using FFmpeg.
+    Always preserves natural forward motion (no reverse playback).
     Supported variants:
-      - 'reverse': Play backwards (ping-pong effect).
       - 'zoom': 1.25x scale punch-in (centered crop) to provide a close-up perspective.
-      - 'reverse_zoom': Reverse playback with 1.25x punch-in zoom.
       - 'zoom_upper': 1.25x scale punch-in offset towards top third (focus on subject/characters).
+      - 'pan_right': Smooth horizontal camera pan from left to right at 1.22x zoom.
+      - 'pan_left': Smooth horizontal camera pan from right to left at 1.22x zoom.
+      - 'zoom_left': 1.25x close-up framed on the left third.
+      - 'zoom_right': 1.25x close-up framed on the right third.
+      - 'trim': Direct cut to specified duration without perspective change.
     """
-    if variant_type == "reverse":
-        vf = "reverse"
-    elif variant_type == "zoom":
+    pan_dur = max(1.0, float(duration or 6.0))
+    if variant_type == "zoom":
         vf = "scale=1.25*iw:-2,crop=trunc(iw/1.25/2)*2:trunc(ih/1.25/2)*2:(in_w-out_w)/2:(in_h-out_h)/2"
-    elif variant_type == "reverse_zoom":
-        vf = "reverse,scale=1.25*iw:-2,crop=trunc(iw/1.25/2)*2:trunc(ih/1.25/2)*2:(in_w-out_w)/2:(in_h-out_h)/2"
     elif variant_type == "zoom_upper":
         vf = "scale=1.25*iw:-2,crop=trunc(iw/1.25/2)*2:trunc(ih/1.25/2)*2:(in_w-out_w)/2:(in_h-out_h)/3"
+    elif variant_type == "pan_right":
+        vf = f"scale=1.22*iw:-2,crop=trunc(iw/1.22/2)*2:trunc(ih/1.22/2)*2:(in_w-out_w)*min(t/{pan_dur:.2f}\\,1):(in_h-out_h)/2"
+    elif variant_type == "pan_left":
+        vf = f"scale=1.22*iw:-2,crop=trunc(iw/1.22/2)*2:trunc(ih/1.22/2)*2:(in_w-out_w)*(1-min(t/{pan_dur:.2f}\\,1)):(in_h-out_h)/2"
+    elif variant_type == "zoom_left":
+        vf = "scale=1.25*iw:-2,crop=trunc(iw/1.25/2)*2:trunc(ih/1.25/2)*2:(in_w-out_w)/6:(in_h-out_h)/2"
+    elif variant_type == "zoom_right":
+        vf = "scale=1.25*iw:-2,crop=trunc(iw/1.25/2)*2:trunc(ih/1.25/2)*2:5*(in_w-out_w)/6:(in_h-out_h)/2"
+    elif variant_type == "trim" or duration is not None:
+        vf = None
     else:
         return source_clip_path
 
@@ -1011,8 +1023,12 @@ def _generate_clip_variant(
         "-y",
         "-i",
         source_clip_path,
-        "-vf",
-        vf,
+    ]
+    if vf:
+        cmd.extend(["-vf", vf])
+    if duration is not None and duration > 0:
+        cmd.extend(["-t", f"{duration:.3f}"])
+    cmd.extend([
         "-c:v",
         "libx264",
         "-preset",
@@ -1023,7 +1039,7 @@ def _generate_clip_variant(
         str(threads or 2),
         "-an",
         variant_path,
-    ]
+    ])
     try:
         subprocess.run(
             cmd,
@@ -1062,6 +1078,7 @@ def combine_videos(
     progress_callback: Callable[[float], None] | None = None,
     scene_target_durations: List[float] | None = None,
     match_materials_to_script: bool = False,
+    sync_scenes_to_audio: bool = True,
 ) -> str:
     # Direct callers and persisted tasks can still supply the raw string.
     # Normalize it once for all downstream enum access.
@@ -1100,65 +1117,6 @@ def combine_videos(
     fit_mode = VideoFitMode(video_fit_mode)
     video_width, video_height = aspect.to_resolution()
 
-    processed_clips = []
-    subclipped_items = []
-    video_duration = 0
-    for video_path in video_paths:
-        clip = None
-        try:
-            clip = _open_video_clip_quietly(video_path)
-            clip_duration = float(clip.duration)
-            clip_w, clip_h = clip.size
-            if (
-                not math.isfinite(clip_duration)
-                or clip_duration <= 0
-                or not all(
-                    math.isfinite(float(dimension)) and float(dimension) > 0
-                    for dimension in (clip_w, clip_h)
-                )
-            ):
-                raise ValueError("invalid video duration or dimensions")
-        except Exception as exc:
-            logger.warning(
-                f"skipping unreadable video source: path={video_path}, error={exc}"
-            )
-            continue
-        finally:
-            close_clip(clip)
-        
-        start_time = 0
-
-        while start_time < clip_duration:
-            end_time = min(start_time + source_clip_duration, clip_duration)
-
-            # 保留所有有效分段。
-            # 这样既不会丢掉“整段视频本身就短于 max_clip_duration”的素材，
-            # 也不会吞掉长视频最后剩下的一小段尾部内容。
-            if end_time > start_time:
-                subclipped_items.append(
-                    SubClippedVideoClip(
-                        file_path=video_path,
-                        start_time=start_time,
-                        end_time=end_time,
-                        width=clip_w,
-                        height=clip_h,
-                        source_file_path=video_path,
-                    )
-                )
-
-            start_time = end_time
-            if video_concat_mode.value == VideoConcatMode.sequential.value:
-                break
-
-    subclipped_items = _prioritize_unique_source_clips(
-        subclipped_items=subclipped_items,
-        concat_mode=video_concat_mode,
-        **({"source_usage": source_usage, "source_groups": source_groups}
-           if source_usage is not None else {}),
-    )
-        
-    logger.debug(f"total subclipped items: {len(subclipped_items)}")
-    
     # Add downloaded clips over and over until the duration of the audio (max_duration) has been reached
     def process_one_clip(indexed_item):
         """把一个源片段裁剪、变速、转场后写出，失败时返回 None。"""
@@ -1228,7 +1186,7 @@ def combine_videos(
                 shuffle_transition = random.choice(transition_funcs)
                 clip = shuffle_transition(clip)
 
-            if clip.duration > max_clip_duration:
+            if clip.duration > max_clip_duration + 0.5:
                 clip = clip.subclipped(0, max_clip_duration)
 
             # Write each candidate clip to a unique temporary file. Threads must not
@@ -1273,172 +1231,360 @@ def combine_videos(
     # 片段始终在线程池里处理。逐片段日志是这一阶段唯一的进度信息，绑定到
     # 发起合成的线程后，WebUI 的任务日志才能收集到它们。
     process_clip_in_task_scope = logging_utils.bind_log_scope(process_one_clip)
-    clip_processing_workers = 1
-    if len(subclipped_items) >= 2:
-        clip_processing_workers = min(_get_clip_processing_concurrency(), len(subclipped_items))
-    with ThreadPoolExecutor(
-        max_workers=clip_processing_workers,
-        thread_name_prefix="clip-process",
-    ) as executor:
-        next_candidate_index = 0
-        while (
-            next_candidate_index < len(subclipped_items)
-            and video_duration < required_video_duration
-        ):
-            remaining_duration = required_video_duration - video_duration
-            batch = []
-            batch_duration = 0.0
-            candidate_index = next_candidate_index
-            while candidate_index < len(subclipped_items) and batch_duration < remaining_duration:
-                subclipped_item = subclipped_items[candidate_index]
-                source_duration = subclipped_item.end_time - subclipped_item.start_time
-                output_duration = min(
-                    max_clip_duration,
-                    source_duration / normalized_clip_speed,
-                )
-                batch.append((candidate_index, subclipped_item))
-                batch_duration += output_duration
-                candidate_index += 1
-            if not batch:
-                break
-            for processed_clip in executor.map(process_clip_in_task_scope, batch):
-                if processed_clip is None:
-                    continue
-                processed_clips.append(processed_clip)
-                video_duration += processed_clip.duration
-                # 每段 4K 素材要处理十几秒，逐段报告覆盖时长，日志和进度条
-                # 才能反映这一阶段仍在推进。
-                logger.info(
-                    f"processed clip {len(processed_clips)}: "
-                    f"{video_duration:.1f} of {required_video_duration:.1f}s covered"
-                )
-                _report_clip_progress(
-                    progress_callback, video_duration, required_video_duration
-                )
-            next_candidate_index = candidate_index
-    
-    # loop processed clips until the video duration covers the audio duration and the small safety margin.
-    if video_duration < required_video_duration:
-        logger.warning(
-            f"video duration ({video_duration:.2f}s) is shorter than required duration "
-            f"({required_video_duration:.2f}s), looping clips to match audio length."
-        )
-        base_clips = processed_clips.copy()
-        is_sequential = (
-            video_concat_mode.value == VideoConcatMode.sequential.value
-            or match_materials_to_script
-        )
-        variant_cache: dict[tuple[str, str], str] = {}
-        variant_types = ["reverse", "zoom", "reverse_zoom", "zoom_upper"]
 
-        if is_sequential and base_clips:
-            # Group base clips by scene (by source_file_path preserving order)
-            scene_groups: list[list[SubClippedVideoClip]] = []
-            seen_sources: dict[str, int] = {}
-            for clip in base_clips:
-                src = clip.source_file_path
-                if src not in seen_sources:
-                    seen_sources[src] = len(scene_groups)
-                    scene_groups.append([])
-                scene_groups[seen_sources[src]].append(clip)
+    processed_clips = []
+    video_duration = 0.0
 
-            num_scenes = len(scene_groups)
-            if num_scenes > 0:
-                if (
-                    scene_target_durations
-                    and len(scene_target_durations) == num_scenes
-                    and sum(scene_target_durations) > 0
-                ):
-                    raw_sum = sum(scene_target_durations)
-                    scale = required_video_duration / raw_sum
-                    scaled_durations = [d * scale for d in scene_target_durations]
-                    target_ends = list(itertools.accumulate(scaled_durations))
+    should_sync_scenes = (
+        sync_scenes_to_audio
+        and (match_materials_to_script or scene_target_durations is not None)
+        and (match_materials_to_script or video_concat_mode.value == VideoConcatMode.sequential.value)
+    )
+
+    if should_sync_scenes and video_paths:
+        logger.info(
+            f"Using strict scene synchronization with narration timeline ({len(video_paths)} scenes, "
+            f"target video duration: {required_video_duration:.2f}s)"
+        )
+        valid_sources = []
+        for vp in video_paths:
+            clip = None
+            try:
+                clip = _open_video_clip_quietly(vp)
+                d = float(clip.duration)
+                w, h = clip.size
+                if math.isfinite(d) and d > 0 and w > 0 and h > 0:
+                    valid_sources.append((vp, d, w, h))
                 else:
-                    target_ends = [
-                        (s + 1) * required_video_duration / num_scenes
-                        for s in range(num_scenes)
-                    ]
-                target_ends[-1] = required_video_duration
+                    raise ValueError("invalid video duration or dimensions")
+            except Exception as exc:
+                logger.warning(f"skipping unreadable video source: path={vp}, error={exc}")
+            finally:
+                close_clip(clip)
 
-                expanded_clips: list[SubClippedVideoClip] = []
-                cur_time = 0.0
+        if not valid_sources:
+            if video_paths:
+                raise RuntimeError("no readable video clips available for merging")
+            logger.warning("no clips available for merging")
+            return combined_video_path
 
-                for s in range(num_scenes):
-                    s_target = target_ends[s]
-                    s_clips = scene_groups[s]
-
-                    # 1. Add base clip(s) for this scene (Repetition 0: original forward)
-                    for clip in s_clips:
-                        expanded_clips.append(clip)
-                        cur_time += clip.duration
-
-                    # 2. If cur_time is less than s_target, repeat clips with perspective variations
-                    rep_idx = 0
-                    while (
-                        (s < num_scenes - 1 and (s_target - cur_time) > (s_clips[0].duration * 0.3))
-                        or (s == num_scenes - 1 and cur_time < required_video_duration)
-                    ):
-                        base_clip = s_clips[rep_idx % len(s_clips)]
-                        rep_number = (rep_idx // len(s_clips)) + 1
-                        variant_type = variant_types[(rep_number - 1) % len(variant_types)]
-                        cache_key = (base_clip.file_path, variant_type)
-                        if cache_key not in variant_cache:
-                            variant_cache[cache_key] = _generate_clip_variant(
-                                source_clip_path=base_clip.file_path,
-                                variant_type=variant_type,
-                                output_dir=output_dir,
-                                threads=threads,
-                            )
-                        var_path = variant_cache[cache_key]
-                        var_clip = SubClippedVideoClip(
-                            file_path=var_path,
-                            duration=base_clip.duration,
-                            width=base_clip.width,
-                            height=base_clip.height,
-                            source_file_path=base_clip.source_file_path,
-                        )
-                        expanded_clips.append(var_clip)
-                        cur_time += var_clip.duration
-                        rep_idx += 1
-
-                processed_clips = expanded_clips
-                video_duration = cur_time
-                logger.info(
-                    f"Sequential scene expansion: {num_scenes} scenes expanded into "
-                    f"{len(processed_clips)} clips covering {video_duration:.2f}s "
-                    f"with reverse and zoom perspective variations."
-                )
+        num_scenes = len(valid_sources)
+        if (
+            scene_target_durations
+            and len(scene_target_durations) == num_scenes
+            and sum(scene_target_durations) > 0
+        ):
+            raw_sum = sum(scene_target_durations)
+            scale = required_video_duration / raw_sum
+            scaled_durations = [d * scale for d in scene_target_durations]
         else:
+            scaled_durations = [required_video_duration / num_scenes] * num_scenes
+
+        variant_types = ["zoom", "pan_right", "zoom_upper", "pan_left"]
+        variant_cache: dict[tuple[str, str, float], str] = {}
+
+        for s in range(num_scenes):
+            scene_target = scaled_durations[s]
+            vp, src_dur, clip_w, clip_h = valid_sources[s]
+            rem_scene = scene_target
+            src_cursor = 0.0
+            scene_clips: list[SubClippedVideoClip] = []
+            primary_clip: SubClippedVideoClip | None = None
             rep_idx = 0
-            for clip in itertools.cycle(base_clips):
-                if video_duration >= required_video_duration:
+
+            # 1. Utiliza trechos do vídeo original da cena até esgotar o material ou atingir a meta
+            while rem_scene > 0.05 and src_cursor < src_dur:
+                if rem_scene <= max_clip_duration + 0.5:
+                    target_subclip_out = rem_scene
+                else:
+                    target_subclip_out = float(max_clip_duration)
+                needed_src_time = target_subclip_out * normalized_clip_speed
+                actual_src_time = min(needed_src_time, src_dur - src_cursor)
+                actual_out_dur = actual_src_time / normalized_clip_speed
+
+                if actual_out_dur < 0.2 and len(scene_clips) > 0:
                     break
-                rep_number = (rep_idx // len(base_clips)) + 1
-                variant_type = variant_types[(rep_number - 1) % len(variant_types)]
-                cache_key = (clip.file_path, variant_type)
-                if cache_key not in variant_cache:
-                    variant_cache[cache_key] = _generate_clip_variant(
-                        source_clip_path=clip.file_path,
-                        variant_type=variant_type,
-                        output_dir=output_dir,
-                        threads=threads,
-                    )
-                var_path = variant_cache[cache_key]
-                var_clip = SubClippedVideoClip(
-                    file_path=var_path,
-                    duration=clip.duration,
-                    width=clip.width,
-                    height=clip.height,
-                    source_file_path=clip.source_file_path,
+
+                item = SubClippedVideoClip(
+                    file_path=vp,
+                    start_time=src_cursor,
+                    end_time=src_cursor + actual_src_time,
+                    width=clip_w,
+                    height=clip_h,
+                    source_file_path=vp,
                 )
-                processed_clips.append(var_clip)
-                video_duration += var_clip.duration
-                rep_idx += 1
+                processed = process_one_clip((len(processed_clips) + len(scene_clips), item))
+                if processed is None:
+                    break
+                scene_clips.append(processed)
+                rem_scene -= processed.duration
+                if primary_clip is None:
+                    primary_clip = processed
+                src_cursor += actual_src_time
+
+            # 2. Se a narração desta cena for mais longa que o vídeo, repete com variações de perspectiva
+            if rem_scene > 0.05 and primary_clip is not None:
+                base_file = primary_clip.file_path
+                while rem_scene > 0.05:
+                    target_var_dur = min(float(max_clip_duration), rem_scene, primary_clip.duration)
+                    if rem_scene - target_var_dur < 0.3:
+                        target_var_dur = rem_scene
+                    variant_type = variant_types[rep_idx % len(variant_types)]
+                    cache_key = (base_file, variant_type, round(target_var_dur, 3))
+                    if cache_key not in variant_cache:
+                        variant_cache[cache_key] = _generate_clip_variant(
+                            source_clip_path=base_file,
+                            variant_type=variant_type,
+                            output_dir=output_dir,
+                            threads=threads,
+                            duration=target_var_dur,
+                        )
+                    var_path = variant_cache[cache_key]
+                    var_clip = SubClippedVideoClip(
+                        file_path=var_path,
+                        duration=target_var_dur,
+                        width=primary_clip.width,
+                        height=primary_clip.height,
+                        source_file_path=primary_clip.source_file_path,
+                    )
+                    scene_clips.append(var_clip)
+                    rem_scene -= target_var_dur
+                    rep_idx += 1
+
+            for c in scene_clips:
+                processed_clips.append(c)
+                video_duration += c.duration
+
+            _report_clip_progress(progress_callback, video_duration, required_video_duration)
             logger.info(
-                f"video duration: {video_duration:.2f}s, audio duration: {audio_duration:.2f}s, "
-                f"required duration: {required_video_duration:.2f}s, "
-                f"looped {len(processed_clips)-len(base_clips)} clips with variations"
+                f"Scene {s + 1}/{num_scenes} synced: {len(scene_clips)} clip(s), "
+                f"scene duration = {sum(c.duration for c in scene_clips):.2f}s (target: {scene_target:.2f}s), "
+                f"timeline = {video_duration:.2f}s of {required_video_duration:.2f}s"
             )
+    else:
+        subclipped_items = []
+        for video_path in video_paths:
+            clip = None
+            try:
+                clip = _open_video_clip_quietly(video_path)
+                clip_duration = float(clip.duration)
+                clip_w, clip_h = clip.size
+                if (
+                    not math.isfinite(clip_duration)
+                    or clip_duration <= 0
+                    or not all(
+                        math.isfinite(float(dimension)) and float(dimension) > 0
+                        for dimension in (clip_w, clip_h)
+                    )
+                ):
+                    raise ValueError("invalid video duration or dimensions")
+            except Exception as exc:
+                logger.warning(
+                    f"skipping unreadable video source: path={video_path}, error={exc}"
+                )
+                continue
+            finally:
+                close_clip(clip)
+            
+            start_time = 0
+
+            while start_time < clip_duration:
+                end_time = min(start_time + source_clip_duration, clip_duration)
+
+                # 保留所有有效分段。
+                # 这样既不会丢掉“整段视频本身就短于 max_clip_duration”的素材，
+                # 也不会吞掉长视频最后剩下的一小段尾部内容。
+                if end_time > start_time:
+                    subclipped_items.append(
+                        SubClippedVideoClip(
+                            file_path=video_path,
+                            start_time=start_time,
+                            end_time=end_time,
+                            width=clip_w,
+                            height=clip_h,
+                            source_file_path=video_path,
+                        )
+                    )
+
+                start_time = end_time
+                if video_concat_mode.value == VideoConcatMode.sequential.value:
+                    break
+
+        subclipped_items = _prioritize_unique_source_clips(
+            subclipped_items=subclipped_items,
+            concat_mode=video_concat_mode,
+            **({"source_usage": source_usage, "source_groups": source_groups}
+               if source_usage is not None else {}),
+        )
+            
+        logger.debug(f"total subclipped items: {len(subclipped_items)}")
+        
+        clip_processing_workers = 1
+        if len(subclipped_items) >= 2:
+            clip_processing_workers = min(_get_clip_processing_concurrency(), len(subclipped_items))
+        with ThreadPoolExecutor(
+            max_workers=clip_processing_workers,
+            thread_name_prefix="clip-process",
+        ) as executor:
+            next_candidate_index = 0
+            while (
+                next_candidate_index < len(subclipped_items)
+                and video_duration < required_video_duration
+            ):
+                remaining_duration = required_video_duration - video_duration
+                batch = []
+                batch_duration = 0.0
+                candidate_index = next_candidate_index
+                while candidate_index < len(subclipped_items) and batch_duration < remaining_duration:
+                    subclipped_item = subclipped_items[candidate_index]
+                    source_duration = subclipped_item.end_time - subclipped_item.start_time
+                    output_duration = min(
+                        max_clip_duration,
+                        source_duration / normalized_clip_speed,
+                    )
+                    batch.append((candidate_index, subclipped_item))
+                    batch_duration += output_duration
+                    candidate_index += 1
+                if not batch:
+                    break
+                for processed_clip in executor.map(process_clip_in_task_scope, batch):
+                    if processed_clip is None:
+                        continue
+                    processed_clips.append(processed_clip)
+                    video_duration += processed_clip.duration
+                    # 每段 4K 素材要处理十几秒，逐段报告覆盖时长，日志和进度条
+                    # 才能反映这一阶段仍在推进。
+                    logger.info(
+                        f"processed clip {len(processed_clips)}: "
+                        f"{video_duration:.1f} of {required_video_duration:.1f}s covered"
+                    )
+                    _report_clip_progress(
+                        progress_callback, video_duration, required_video_duration
+                    )
+                next_candidate_index = candidate_index
+        
+        # loop processed clips until the video duration covers the audio duration and the small safety margin.
+        if video_duration < required_video_duration:
+            logger.warning(
+                f"video duration ({video_duration:.2f}s) is shorter than required duration "
+                f"({required_video_duration:.2f}s), looping clips to match audio length."
+            )
+            base_clips = processed_clips.copy()
+            is_sequential = (
+                video_concat_mode.value == VideoConcatMode.sequential.value
+                or match_materials_to_script
+            )
+            variant_cache: dict[tuple[str, str], str] = {}
+            variant_types = ["zoom", "pan_right", "zoom_upper", "pan_left"]
+
+            if is_sequential and base_clips:
+                # Group base clips by scene (by source_file_path preserving order)
+                scene_groups: list[list[SubClippedVideoClip]] = []
+                seen_sources: dict[str, int] = {}
+                for clip in base_clips:
+                    src = clip.source_file_path
+                    if src not in seen_sources:
+                        seen_sources[src] = len(scene_groups)
+                        scene_groups.append([])
+                    scene_groups[seen_sources[src]].append(clip)
+
+                num_scenes = len(scene_groups)
+                if num_scenes > 0:
+                    if (
+                        scene_target_durations
+                        and len(scene_target_durations) == num_scenes
+                        and sum(scene_target_durations) > 0
+                    ):
+                        raw_sum = sum(scene_target_durations)
+                        scale = required_video_duration / raw_sum
+                        scaled_durations = [d * scale for d in scene_target_durations]
+                        target_ends = list(itertools.accumulate(scaled_durations))
+                    else:
+                        target_ends = [
+                            (s + 1) * required_video_duration / num_scenes
+                            for s in range(num_scenes)
+                        ]
+                    target_ends[-1] = required_video_duration
+
+                    expanded_clips: list[SubClippedVideoClip] = []
+                    cur_time = 0.0
+
+                    for s in range(num_scenes):
+                        s_target = target_ends[s]
+                        s_clips = scene_groups[s]
+
+                        # 1. Add base clip(s) for this scene (Repetition 0: original forward)
+                        for clip in s_clips:
+                            expanded_clips.append(clip)
+                            cur_time += clip.duration
+
+                        # 2. If cur_time is less than s_target, repeat clips with perspective variations
+                        rep_idx = 0
+                        while (
+                            (s < num_scenes - 1 and (s_target - cur_time) > (s_clips[0].duration * 0.3))
+                            or (s == num_scenes - 1 and cur_time < required_video_duration)
+                        ):
+                            base_clip = s_clips[rep_idx % len(s_clips)]
+                            rep_number = (rep_idx // len(s_clips)) + 1
+                            variant_type = variant_types[(rep_number - 1) % len(variant_types)]
+                            cache_key = (base_clip.file_path, variant_type)
+                            if cache_key not in variant_cache:
+                                variant_cache[cache_key] = _generate_clip_variant(
+                                    source_clip_path=base_clip.file_path,
+                                    variant_type=variant_type,
+                                    output_dir=output_dir,
+                                    threads=threads,
+                                )
+                            var_path = variant_cache[cache_key]
+                            var_clip = SubClippedVideoClip(
+                                file_path=var_path,
+                                duration=base_clip.duration,
+                                width=base_clip.width,
+                                height=base_clip.height,
+                                source_file_path=base_clip.source_file_path,
+                            )
+                            expanded_clips.append(var_clip)
+                            cur_time += var_clip.duration
+                            rep_idx += 1
+
+                    processed_clips = expanded_clips
+                    video_duration = cur_time
+                    logger.info(
+                        f"Sequential scene expansion: {num_scenes} scenes expanded into "
+                        f"{len(processed_clips)} clips covering {video_duration:.2f}s "
+                        f"with reverse and zoom perspective variations."
+                    )
+            else:
+                rep_idx = 0
+                for clip in itertools.cycle(base_clips):
+                    if video_duration >= required_video_duration:
+                        break
+                    rep_number = (rep_idx // len(base_clips)) + 1
+                    variant_type = variant_types[(rep_number - 1) % len(variant_types)]
+                    cache_key = (clip.file_path, variant_type)
+                    if cache_key not in variant_cache:
+                        variant_cache[cache_key] = _generate_clip_variant(
+                            source_clip_path=clip.file_path,
+                            variant_type=variant_type,
+                            output_dir=output_dir,
+                            threads=threads,
+                        )
+                    var_path = variant_cache[cache_key]
+                    var_clip = SubClippedVideoClip(
+                        file_path=var_path,
+                        duration=clip.duration,
+                        width=clip.width,
+                        height=clip.height,
+                        source_file_path=clip.source_file_path,
+                    )
+                    processed_clips.append(var_clip)
+                    video_duration += var_clip.duration
+                    rep_idx += 1
+                logger.info(
+                    f"video duration: {video_duration:.2f}s, audio duration: {audio_duration:.2f}s, "
+                    f"required duration: {required_video_duration:.2f}s, "
+                    f"looped {len(processed_clips)-len(base_clips)} clips with variations"
+                )
      
     # merge video clips progressively, avoid loading all videos at once to avoid memory overflow
     logger.info("starting clip merging process")
@@ -2150,15 +2296,81 @@ def generate_video(
         return bgm_mix_succeeded
 
 
+def find_nearest_silence_pause(
+    media_path: str,
+    target_seconds: float,
+    search_window: float = 3.5,
+    noise_db: float = -35.0,
+    min_silence: float = 0.2,
+) -> float:
+    """
+    Use FFmpeg silencedetect to snap a target split timestamp (e.g., end of Scene 1 Cold Open)
+    to the midpoint of the nearest natural narration pause within ±search_window seconds.
+    """
+    import re
+
+    if not media_path or not os.path.isfile(media_path) or target_seconds <= 0:
+        return target_seconds
+
+    ffmpeg_bin = utils.get_ffmpeg_binary()
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-i",
+        media_path,
+        "-af",
+        f"silencedetect=noise={noise_db}dB:d={min_silence}",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        stderr = res.stderr or ""
+        starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", stderr)]
+        ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", stderr)]
+        midpoints = []
+        for idx, s in enumerate(starts):
+            if idx < len(ends) and ends[idx] >= s:
+                midpoints.append((s + ends[idx]) / 2.0)
+            else:
+                midpoints.append(s)
+
+        candidates = [
+            t for t in midpoints if abs(t - target_seconds) <= search_window and t > 1.5
+        ]
+        if candidates:
+            best = min(candidates, key=lambda t: abs(t - target_seconds))
+            logger.info(
+                f"snapped bumper split from {target_seconds:.2f}s to nearest silence pause at {best:.2f}s"
+            )
+            return best
+    except Exception as exc:
+        logger.warning(f"silencedetect failed for {media_path}: {exc}")
+
+    return target_seconds
+
+
 def attach_intro_outro(
     main_video_path: str,
     opening_video: str = "",
     ending_video: str = "",
     output_path: str = None,
+    intro_insert_after_seconds: float | None = None,
 ) -> str:
     """
     Concat opening video (intro) and ending video (outro) to main video.
-    If neither exists, returns main_video_path untouched.
+    When intro_insert_after_seconds is provided (> 1.0s and < main_duration - 2.0s),
+    places the opening bumper AFTER the Cold Open hook (Part 1 -> Opening -> Part 2 -> Ending)
+    with smooth audio fades.
+    If neither opening nor ending exists, returns main_video_path untouched.
     """
     opening_exists = bool(opening_video and os.path.isfile(opening_video))
     ending_exists = bool(ending_video and os.path.isfile(ending_video))
@@ -2169,25 +2381,16 @@ def attach_intro_outro(
         output_path = main_video_path
 
     temp_output = f"{output_path}.intro_outro_temp.mp4"
-    inputs = []
-    if opening_exists:
-        inputs.append(opening_video)
-    inputs.append(main_video_path)
-    if ending_exists:
-        inputs.append(ending_video)
-
     ffmpeg_bin = utils.get_ffmpeg_binary()
 
+    main_duration = 0.0
     try:
         main_clip = VideoFileClip(main_video_path)
         target_w, target_h = main_clip.size
+        main_duration = float(main_clip.duration or 0.0)
         close_clip(main_clip)
     except Exception:
         target_w, target_h = 1920, 1080
-
-    cmd = [ffmpeg_bin, "-y", "-nostdin"]
-    filter_complex_parts = []
-    concat_inputs = []
 
     def _file_has_audio(file_p: str) -> bool:
         try:
@@ -2202,24 +2405,115 @@ def attach_intro_outro(
         except Exception:
             return False
 
-    for idx, fpath in enumerate(inputs):
-        cmd.extend(["-i", fpath])
-        filter_complex_parts.append(
-            f"[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{idx}];"
+    use_cold_open_split = (
+        opening_exists
+        and intro_insert_after_seconds is not None
+        and intro_insert_after_seconds > 1.0
+        and (main_duration <= 0.0 or intro_insert_after_seconds < main_duration - 2.0)
+    )
+
+    cmd = [ffmpeg_bin, "-y", "-nostdin"]
+    filter_complex_parts = []
+    concat_inputs = []
+
+    if use_cold_open_split:
+        split_t = float(intro_insert_after_seconds)
+        fade_dur = 0.35
+        fade_out_start = max(0.0, split_t - fade_dur)
+
+        # Input 0: main_video_path, Input 1: opening_video, optional Input 2: ending_video
+        cmd.extend(["-i", main_video_path, "-i", opening_video])
+        if ending_exists:
+            cmd.extend(["-i", ending_video])
+
+        main_has_audio = _file_has_audio(main_video_path)
+        open_has_audio = _file_has_audio(opening_video)
+
+        scale_pad = (
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"
         )
-        if _file_has_audio(fpath):
+
+        # Split main video into Part 1 (Cold Open) and Part 2 (Main body)
+        filter_complex_parts.append(
+            f"[0:v]split=2[v0_raw1][v0_raw2];"
+            f"[v0_raw1]trim=start=0:end={split_t:.3f},setpts=PTS-STARTPTS,{scale_pad}[v_p1];"
+            f"[v0_raw2]trim=start={split_t:.3f},setpts=PTS-STARTPTS,{scale_pad}[v_p2];"
+        )
+        if main_has_audio:
             filter_complex_parts.append(
-                f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}];"
+                f"[0:a]asplit=2[a0_raw1][a0_raw2];"
+                f"[a0_raw1]atrim=start=0:end={split_t:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:st={fade_out_start:.3f}:d={fade_dur:.2f},"
+                f"aformat=sample_rates=44100:channel_layouts=stereo[a_p1];"
+                f"[a0_raw2]atrim=start={split_t:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d={fade_dur:.2f},"
+                f"aformat=sample_rates=44100:channel_layouts=stereo[a_p2];"
             )
         else:
             filter_complex_parts.append(
-                f"anullsrc=channel_layout=stereo:sample_rate=44100[a{idx}];"
+                f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{split_t:.3f}[a_p1];"
+                f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{max(0.1, main_duration - split_t):.3f}[a_p2];"
             )
-        concat_inputs.append(f"[v{idx}][a{idx}]")
+
+        # Opening bumper
+        filter_complex_parts.append(f"[1:v]{scale_pad}[v_open];")
+        if open_has_audio:
+            filter_complex_parts.append(
+                "[1:a]aformat=sample_rates=44100:channel_layouts=stereo[a_open];"
+            )
+        else:
+            filter_complex_parts.append(
+                "anullsrc=channel_layout=stereo:sample_rate=44100[a_open];"
+            )
+
+        concat_inputs.extend(["[v_p1][a_p1]", "[v_open][a_open]", "[v_p2][a_p2]"])
+
+        # Optional Ending bumper
+        if ending_exists:
+            filter_complex_parts.append(f"[2:v]{scale_pad}[v_end];")
+            if _file_has_audio(ending_video):
+                filter_complex_parts.append(
+                    "[2:a]aformat=sample_rates=44100:channel_layouts=stereo[a_end];"
+                )
+            else:
+                filter_complex_parts.append(
+                    "anullsrc=channel_layout=stereo:sample_rate=44100[a_end];"
+                )
+            concat_inputs.append("[v_end][a_end]")
+
+        logger.info(
+            f"attaching cold-open intro/outro: split_at={split_t:.2f}s, "
+            f"opening={opening_exists}, ending={ending_exists} -> {temp_output}"
+        )
+    else:
+        inputs = []
+        if opening_exists:
+            inputs.append(opening_video)
+        inputs.append(main_video_path)
+        if ending_exists:
+            inputs.append(ending_video)
+
+        for idx, fpath in enumerate(inputs):
+            cmd.extend(["-i", fpath])
+            filter_complex_parts.append(
+                f"[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{idx}];"
+            )
+            if _file_has_audio(fpath):
+                filter_complex_parts.append(
+                    f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}];"
+                )
+            else:
+                filter_complex_parts.append(
+                    f"anullsrc=channel_layout=stereo:sample_rate=44100[a{idx}];"
+                )
+            concat_inputs.append(f"[v{idx}][a{idx}]")
+
+        logger.info(f"attaching intro/outro: opening={opening_exists}, ending={ending_exists} -> {temp_output}")
 
     concat_chain = "".join(concat_inputs)
-    filter_complex_str = "".join(filter_complex_parts) + f"{concat_chain}concat=n={len(inputs)}:v=1:a=1[outv][outa]"
+    filter_complex_str = "".join(filter_complex_parts) + f"{concat_chain}concat=n={len(concat_inputs)}:v=1:a=1[outv][outa]"
     cmd.extend([
         "-filter_complex", filter_complex_str,
         "-map", "[outv]",
@@ -2231,7 +2525,6 @@ def attach_intro_outro(
         temp_output
     ])
 
-    logger.info(f"attaching intro/outro: opening={opening_exists}, ending={ending_exists} -> {temp_output}")
     res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     if res.returncode == 0 and os.path.isfile(temp_output):
         if output_path == main_video_path:

@@ -265,6 +265,7 @@ _RUNTIME_CONFIG_SECTIONS = {
     "siliconflow": config.siliconflow,
     "fish_audio": config.fish_audio,
     "voxcpm": config.voxcpm,
+    "whisper": config.whisper,
     "ui": config.ui,
 }
 # 设置预设与密钥备份使用各自的文件标识。导入时先校验 schema 和版本，
@@ -714,7 +715,10 @@ def _initialize_session_state():
             llm.MAX_SCRIPT_SYSTEM_PROMPT_LENGTH,
         ),
         "match_materials_to_script": bool(
-            config.app.get("match_materials_to_script", False)
+            config.app.get("match_materials_to_script", True)
+        ),
+        "sync_scenes_to_audio": bool(
+            config.app.get("sync_scenes_to_audio", True)
         ),
         "custom_bgm_file_input": _saved_ui_text("custom_bgm_file"),
         "sonilo_bgm_prompt_input": _saved_ui_text(
@@ -1607,7 +1611,10 @@ def _apply_restored_params(params):
     )
     _set_stable_widget_value("video_count_select", params.get("video_count", 1))
     st.session_state["match_materials_to_script"] = bool(
-        params.get("match_materials_to_script", False)
+        params.get("match_materials_to_script", True)
+    )
+    st.session_state["sync_scenes_to_audio"] = bool(
+        params.get("sync_scenes_to_audio", True)
     )
 
     # 音频设置。TTS server 未写入旧任务，根据历史 voice_name 推断。
@@ -2684,7 +2691,10 @@ def sync_script_order_concat_mode():
     """在文案顺序匹配开启时固定使用顺序拼接，并在关闭后恢复原选择。"""
     widget_key = localized_widget_key("video_concat_mode_select")
     previous_key = "video_concat_mode_before_script_order_match"
-    match_script_order = bool(st.session_state.get("match_materials_to_script", False))
+    match_script_order = (
+        bool(st.session_state.get("match_materials_to_script", False))
+        or bool(st.session_state.get("sync_scenes_to_audio", False))
+    )
 
     if match_script_order:
         current_mode = st.session_state.get(widget_key, VideoConcatMode.random.value)
@@ -6279,6 +6289,107 @@ def _render_video_settings(panel, params):
                 else:
                     st.caption("Gera clipes de vídeo localmente no ComfyUI via Wan 2.1 Text-to-Video.")
 
+                # Seletor de Estilo Visual (Caderno Animado como padrão, mas livre para trocar na tela principal)
+                comfyui_style_presets = {
+                    "caderno_animado": {
+                        "label": "Caderno Animado (Padrão — Desenho no Caderno)",
+                        "template": "{term}, animated notebook doodle style, cute colorful marker sketch on spiral lined notebook paper, clean wooden desk background, vibrant educational illustration, high resolution",
+                        "negative": "photorealistic, real life photo, realistic animals, wildlife documentary, cgi, 3d render, plastic, fake, low quality, worst quality, blurry, distorted, deformation, static, artifacts",
+                    },
+                    "livre": {
+                        "label": "Livre / Apenas meu prompt (Sem estilo fixo)",
+                        "template": "{term}",
+                        "negative": "low quality, worst quality, blurry, distorted, deformation, static, artifacts",
+                    },
+                    "3d_pixar": {
+                        "label": "Animação 3D (Estilo Pixar / Cinema)",
+                        "template": "{term}, vibrant 3d animation style, Pixar aesthetic, expressive characters, cinematic studio lighting, high resolution",
+                        "negative": "2d sketch, flat drawing, notebook paper, low quality, worst quality, blurry, distorted, deformation, static, artifacts",
+                    },
+                    "cinematografico": {
+                        "label": "Cinematográfico / Realista",
+                        "template": "{term}, cinematic film shot, photorealistic, natural lighting, shallow depth of field, 4k, high detail",
+                        "negative": "cartoon, anime, doodle, sketch, drawing, low quality, worst quality, blurry, distorted, artifacts",
+                    },
+                    "personalizado": {
+                        "label": "Personalizado (Editar manualmente)",
+                        "template": None,
+                        "negative": None,
+                    },
+                }
+                cur_tpl = str(
+                    config.snapshot_config_with_pending(config.app).get(
+                        "comfyui_prompt_template",
+                        comfyui_style_presets["caderno_animado"]["template"],
+                    )
+                    or ""
+                ).strip()
+                cur_neg = str(
+                    config.snapshot_config_with_pending(config.app).get(
+                        "comfyui_negative_prompt",
+                        comfyui_style_presets["caderno_animado"]["negative"],
+                    )
+                    or ""
+                ).strip()
+
+                detected_preset = "personalizado"
+                for p_key, p_cfg in comfyui_style_presets.items():
+                    if p_cfg["template"] is not None and cur_tpl == p_cfg["template"]:
+                        detected_preset = p_key
+                        break
+
+                preset_keys = list(comfyui_style_presets.keys())
+                if "comfyui_style_preset_main" not in st.session_state:
+                    st.session_state["comfyui_style_preset_main"] = detected_preset
+                if "comfyui_prompt_template_main" not in st.session_state:
+                    st.session_state["comfyui_prompt_template_main"] = cur_tpl
+                if "comfyui_negative_prompt_main" not in st.session_state:
+                    st.session_state["comfyui_negative_prompt_main"] = cur_neg
+
+                def _on_comfyui_style_preset_change():
+                    chosen = st.session_state.get("comfyui_style_preset_main", "caderno_animado")
+                    preset = comfyui_style_presets.get(chosen)
+                    if preset and preset["template"] is not None:
+                        st.session_state["comfyui_prompt_template_main"] = preset["template"]
+                        st.session_state["comfyui_negative_prompt_main"] = preset["negative"]
+                        _set_runtime_config("app", "comfyui_prompt_template", preset["template"])
+                        _set_runtime_config("app", "comfyui_negative_prompt", preset["negative"])
+
+                selected_style_preset = st.selectbox(
+                    "Estilo Visual (ComfyUI)",
+                    options=preset_keys,
+                    format_func=lambda k: comfyui_style_presets[k]["label"],
+                    key="comfyui_style_preset_main",
+                    on_change=_on_comfyui_style_preset_change,
+                    help="Define o estilo anexado automaticamente ao seu prompt. Escolha 'Livre' para usar apenas o que você digitar nas cenas.",
+                )
+
+                with st.expander(
+                    "Customizar Prompt de Estilo / Negativo",
+                    expanded=(selected_style_preset == "personalizado"),
+                ):
+                    main_prompt_tpl = st.text_area(
+                        "Prompt Template (use {term} onde entra o texto da cena)",
+                        key="comfyui_prompt_template_main",
+                        height=90,
+                    ).strip()
+                    main_neg_prompt = st.text_area(
+                        "Negative Prompt (o que evitar na geração)",
+                        key="comfyui_negative_prompt_main",
+                        height=75,
+                    ).strip()
+                    _set_runtime_config("app", "comfyui_prompt_template", main_prompt_tpl or "{term}")
+                    _set_runtime_config("app", "comfyui_negative_prompt", main_neg_prompt)
+
+                comfyui_keyframe_dir = st.text_input(
+                    "Pasta de Keyframes I2V (cena1.jpg, cena2.jpg...)",
+                    value="",
+                    key="comfyui_keyframe_dir_input",
+                    placeholder="Opcional: caminho da pasta com cena1.jpg, cena2.jpg...",
+                    help="Opcional. Se preenchido com MiniMax H3, usa cena1/cena2/... como primeiro frame (Image-to-Video). Cenas sem imagem continuam usando Text-to-Video.",
+                ).strip()
+                params.comfyui_keyframe_dir = comfyui_keyframe_dir or None
+
             if params.video_source == "drawthings":
                 dt_models = [
                     ("Qwen Image 2.1", "Qwen Image 2.1 (Recomendado)"),
@@ -6374,7 +6485,10 @@ def _render_video_settings(panel, params):
                 format_func=lambda value: dict(
                     (v, label) for label, v in video_concat_modes
                 )[value],
-                disabled=bool(st.session_state.get("match_materials_to_script", False)),
+                disabled=(
+                    bool(st.session_state.get("match_materials_to_script", False))
+                    or bool(st.session_state.get("sync_scenes_to_audio", False))
+                ),
             )
             params.video_concat_mode = VideoConcatMode(selected_concat_mode)
 
@@ -6389,9 +6503,22 @@ def _render_video_settings(panel, params):
                 "match_materials_to_script",
                 params.match_materials_to_script,
             )
+
+            params.sync_scenes_to_audio = st.checkbox(
+                tr("Sync Scenes to Narration"),
+                value=bool(st.session_state.get("sync_scenes_to_audio", True)),
+                help=tr("Sync Scenes to Narration Help"),
+                key="sync_scenes_to_audio",
+                on_change=sync_script_order_concat_mode,
+            )
+            _set_runtime_config(
+                "app",
+                "sync_scenes_to_audio",
+                params.sync_scenes_to_audio,
+            )
             # 顺序匹配开启时，sequential 是派生出的强制值，不应覆盖用户在关闭
             # 该功能时选择的拼接偏好；关闭后仍能恢复此前的 random/sequential。
-            if not params.match_materials_to_script:
+            if not params.match_materials_to_script and not params.sync_scenes_to_audio:
                 _set_runtime_config(
                     "ui", "video_concat_mode", params.video_concat_mode.value
                 )
@@ -8936,6 +9063,51 @@ def _render_subtitle_settings(panel, params):
             )
             _set_runtime_config("ui", "subtitle_enabled", params.subtitle_enabled)
             subtitle_settings_disabled = not params.subtitle_enabled
+
+            # Subtitle / Timestamp Provider Selection
+            subtitle_providers = [
+                ("edge", tr("Subtitle Provider Edge")),
+                ("whisper", tr("Subtitle Provider Whisper")),
+            ]
+            current_provider = str(config.app.get("subtitle_provider", "edge") or "edge").strip().lower()
+            if current_provider not in ("edge", "whisper"):
+                current_provider = "edge"
+            provider_keys = [k for k, _ in subtitle_providers]
+            selected_provider_idx = provider_keys.index(current_provider) if current_provider in provider_keys else 0
+
+            selected_subtitle_provider = stable_selectbox(
+                tr("Subtitle / Timestamp Provider"),
+                options=provider_keys,
+                default_value=provider_keys[selected_provider_idx],
+                key="subtitle_provider_select",
+                format_func=lambda val: dict(subtitle_providers).get(val, val),
+                disabled=subtitle_settings_disabled,
+            )
+            _set_runtime_config("app", "subtitle_provider", selected_subtitle_provider)
+
+            if selected_subtitle_provider == "whisper":
+                whisper_models = [
+                    ("base", tr("Whisper Model Base")),
+                    ("tiny", tr("Whisper Model Tiny")),
+                    ("small", tr("Whisper Model Small")),
+                    ("medium", tr("Whisper Model Medium")),
+                    ("large-v3", tr("Whisper Model Large")),
+                ]
+                current_wm = str(config.whisper.get("model_size", "base") or "base").strip().lower()
+                wm_keys = [k for k, _ in whisper_models]
+                selected_wm_idx = wm_keys.index(current_wm) if current_wm in wm_keys else 0
+                selected_whisper_model = stable_selectbox(
+                    tr("Whisper Model Size"),
+                    options=wm_keys,
+                    default_value=wm_keys[selected_wm_idx],
+                    key="whisper_model_size_select",
+                    format_func=lambda val: dict(whisper_models).get(val, val),
+                    disabled=subtitle_settings_disabled,
+                )
+                _set_runtime_config("whisper", "model_size", selected_whisper_model)
+                st.caption(tr("Whisper Active Caption").format(model=selected_whisper_model))
+            else:
+                st.caption(tr("Edge TTS Active Caption"))
             font_names = get_all_fonts()
             saved_font_name = config.ui.get(
                 "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
@@ -9796,7 +9968,10 @@ def _render_application():
 
     params = VideoParams(video_subject="")
     params.match_materials_to_script = bool(
-        st.session_state.get("match_materials_to_script", False)
+        st.session_state.get("match_materials_to_script", True)
+    )
+    params.sync_scenes_to_audio = bool(
+        st.session_state.get("sync_scenes_to_audio", True)
     )
     _render_script_settings(left_panel, params)
 

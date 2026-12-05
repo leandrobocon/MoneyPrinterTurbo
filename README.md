@@ -19,7 +19,8 @@ Este repositório traz melhorias essenciais de sincronização narrativa, varied
 
 ### 1. 🎯 Sincronização Inteligente de Cenas por Conteúdo Narrativo
 - **Distribuição Proporcional por Conteúdo:** A duração de cada cena é calculada dinamicamente com base na narração real em áudio e nas legendas (`compute_content_scene_durations`).
-- **Eliminação de Descompasso:** Em vídeos com múltiplos tópicos, as cenas permanecem na tela exatamente pelo tempo em que seu assunto está sendo narrado, em vez de ficarem presas a repetições globais desincronizadas.
+- **Blindagem Contra Invasão de Cenas:** Cada cena é estritamente confinada à sua faixa de tempo da narração (`sync_scenes_to_audio = true`). Se o clipe gerado for mais curto, as variações de perspectiva são cortadas com precisão de milissegundos no final da fala correspondente antes de liberar a transição para a próxima cena.
+- **Configuração e Controle no WebUI:** Ativado por padrão no `config.toml` e com opção de ativação/desativação direta na interface WebUI (*"Sincronizar cenas com a narração (evitar invasão)"*).
 - **Suporte a Timestamps nos Prompts:** Permite definir marcações temporais diretas no prompt (ex: `Cena 1 (0:00 - 0:25): ...`) ou balancear automaticamente por orações e parágrafos do roteiro.
 
 ### 2. 🎬 Repetições Dinâmicas com Perspectivas Alternadas (Reverso e Zoom)

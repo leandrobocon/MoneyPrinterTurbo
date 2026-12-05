@@ -2538,6 +2538,9 @@ def download_videos(
     image_motion: ImageMotion = ImageMotion.zoom,
     jalapeno_video_endpoint: volcengine_seedance.SeedanceEndpoint | None = None,
     codex_image_context=None,
+    comfyui_keyframe_dir: str | None = None,
+    comfyui_prompt_template: str | None = None,
+    comfyui_negative_prompt: str | None = None,
 ) -> List[str]:
     """
     搜索并下载覆盖配音时长所需的素材，返回本地文件路径。
@@ -2669,6 +2672,9 @@ def download_videos(
             audio_duration=audio_duration,
             max_clip_duration=max_clip_duration,
             material_directory=material_directory,
+            comfyui_keyframe_dir=comfyui_keyframe_dir,
+            comfyui_prompt_template=comfyui_prompt_template,
+            comfyui_negative_prompt=comfyui_negative_prompt,
         )
     if source in ("drawthings", "draw_things"):
         return _download_videos_drawthings_on_demand(
@@ -3367,6 +3373,23 @@ def _download_videos_metaso_minimax_on_demand(
     return video_paths
 
 
+_COMFYUI_KEYFRAME_EXTENSIONS = (".jpeg", ".jpg", ".png", ".webp")
+
+
+def _find_comfyui_keyframe(keyframe_dir: str | None, scene_index: int) -> str | None:
+    """Find cena{idx}.{jpeg,jpg,png,webp} (1-based) in keyframe_dir, or return None."""
+    if not keyframe_dir or not str(keyframe_dir).strip():
+        return None
+    base_dir = os.path.expanduser(str(keyframe_dir).strip())
+    if not os.path.isdir(base_dir):
+        return None
+    for ext in _COMFYUI_KEYFRAME_EXTENSIONS:
+        candidate = os.path.join(base_dir, f"cena{scene_index}{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def _download_videos_comfyui_on_demand(
     *,
     task_id: str,
@@ -3375,6 +3398,9 @@ def _download_videos_comfyui_on_demand(
     audio_duration: float,
     max_clip_duration: int,
     material_directory: str,
+    comfyui_keyframe_dir: str | None = None,
+    comfyui_prompt_template: str | None = None,
+    comfyui_negative_prompt: str | None = None,
 ) -> List[str]:
     """顺序调用本地 ComfyUI Wan 2.1 生成视频素材，覆盖配音时长后停止。"""
     video_paths: List[str] = []
@@ -3410,13 +3436,21 @@ def _download_videos_comfyui_on_demand(
         )
 
     total_duration = 0.0
-    for search_term in search_terms:
+    for idx, search_term in enumerate(search_terms, start=1):
+        first_frame_path = _find_comfyui_keyframe(comfyui_keyframe_dir, idx)
+        if first_frame_path:
+            logger.info(
+                f"ComfyUI scene {idx}: using I2V keyframe {first_frame_path}"
+            )
         try:
             saved_video_path, gen_dur = comfyui.generate_video(
                 search_term=search_term,
                 video_aspect=video_aspect,
                 duration=clip_duration,
                 save_dir=material_directory,
+                first_frame_path=first_frame_path,
+                prompt_template_override=comfyui_prompt_template,
+                negative_prompt_override=comfyui_negative_prompt,
             )
         except Exception as exc:
             logger.error(f"ComfyUI Wan 2.1 video generation failed for {search_term!r}: {exc}")

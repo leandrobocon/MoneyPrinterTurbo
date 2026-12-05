@@ -1672,6 +1672,121 @@ class TestVideoService(unittest.TestCase):
             ]
         )
 
+    def test_combine_videos_strictly_synchronizes_scenes_to_audio_targets(self):
+        """
+        Quando sync_scenes_to_audio está ativo, cada cena deve ter sua duração estritamente
+        limitada à meta calculada do áudio, sem invadir as cenas vizinhas.
+        """
+        class _FakeAudioClip:
+            duration = 15.0
+
+            def close(self):
+                pass
+
+        class _FakeVideoClip:
+            def __init__(self, duration):
+                self.duration = duration
+                self.size = (1080, 1920)
+                self.w = 1080
+                self.h = 1920
+
+            def subclipped(self, start_time, end_time):
+                return _FakeVideoClip(end_time - start_time)
+
+            def close(self):
+                pass
+
+        written_clips = []
+        def _capture_written(clip, clip_file, **_kwargs):
+            written_clips.append((clip.duration, clip_file))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            combined_video_path = os.path.join(temp_dir, "combined.mp4")
+            with (
+                patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()),
+                patch.object(
+                    vd,
+                    "_open_video_clip_quietly",
+                    side_effect=lambda _path: _FakeVideoClip(10.0),
+                ),
+                patch.object(vd, "_write_videofile_with_codec_fallback", side_effect=_capture_written),
+                patch.object(vd, "concat_video_clips_with_ffmpeg") as mock_concat,
+                patch.object(vd, "delete_files"),
+            ):
+                vd.combine_videos(
+                    combined_video_path=combined_video_path,
+                    video_paths=["scene1.mp4", "scene2.mp4", "scene3.mp4"],
+                    audio_file="audio.mp3",
+                    video_concat_mode=vd.VideoConcatMode.sequential,
+                    max_clip_duration=6,
+                    scene_target_durations=[4.0, 5.0, 6.0],
+                    sync_scenes_to_audio=True,
+                )
+
+        mock_concat.assert_called_once()
+        self.assertEqual(len(written_clips), 3)
+        durs = [d for d, _ in written_clips]
+        self.assertAlmostEqual(durs[0], 4.0 * (15.1 / 15.0), places=2)
+        self.assertAlmostEqual(durs[1], 5.0 * (15.1 / 15.0), places=2)
+        self.assertAlmostEqual(durs[2], 6.0 * (15.1 / 15.0), places=2)
+
+    def test_combine_videos_scene_sync_trims_variations_to_exact_remaining_duration(self):
+        """
+        Quando o vídeo da cena for mais curto que o áudio daquela parte, as repetições
+        (variações) geradas devem ser cortadas exatamente no tempo restante para não invadir.
+        """
+        class _FakeAudioClip:
+            duration = 10.0
+
+            def close(self):
+                pass
+
+        class _FakeVideoClip:
+            def __init__(self, duration):
+                self.duration = duration
+                self.size = (1080, 1920)
+                self.w = 1080
+                self.h = 1920
+
+            def subclipped(self, start_time, end_time):
+                return _FakeVideoClip(end_time - start_time)
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            combined_video_path = os.path.join(temp_dir, "combined.mp4")
+            with (
+                patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()),
+                patch.object(
+                    vd,
+                    "_open_video_clip_quietly",
+                    side_effect=lambda _path: _FakeVideoClip(5.0),
+                ),
+                patch.object(vd, "_write_videofile_with_codec_fallback"),
+                patch.object(
+                    vd,
+                    "_generate_clip_variant",
+                    side_effect=lambda source_clip_path, variant_type, output_dir, threads, duration=None: os.path.join(output_dir, f"var_{variant_type}.mp4"),
+                ) as mock_variant,
+                patch.object(vd, "concat_video_clips_with_ffmpeg") as mock_concat,
+                patch.object(vd, "delete_files"),
+            ):
+                vd.combine_videos(
+                    combined_video_path=combined_video_path,
+                    video_paths=["scene_short.mp4"],
+                    audio_file="audio.mp3",
+                    video_concat_mode=vd.VideoConcatMode.sequential,
+                    max_clip_duration=6,
+                    scene_target_durations=[10.0],
+                    sync_scenes_to_audio=True,
+                )
+
+        mock_concat.assert_called_once()
+        self.assertTrue(mock_variant.called)
+        last_call_kwargs = mock_variant.call_args.kwargs
+        self.assertAlmostEqual(last_call_kwargs["duration"], 5.1, places=1)
+
     def test_stage_heartbeat_logs_while_running_and_stops_afterwards(self):
         """
         最终成片编码期间 MoviePy 不输出任何日志。心跳要在阶段运行时按间隔
